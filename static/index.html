@@ -41,6 +41,11 @@
 
   <main class="main">
     <div class="topbar">
+      <div class="source-filter" id="source-filter" role="group" aria-label="Data source">
+        <button class="source-btn active" data-source="all">All sources</button>
+        <button class="source-btn" data-source="claude">Claude</button>
+        <button class="source-btn" data-source="vibe">Vibe</button>
+      </div>
       <div class="date-presets">
         <button class="preset-btn" data-preset="all">All Time</button>
         <button class="preset-btn active" data-preset="today">Today</button>
@@ -63,26 +68,32 @@
     <div class="content">
       <div class="stat-cards" id="stat-cards">
         <div class="stat-card" style="animation-delay:0s">
-          <span class="stat-label">API Calls</span>
+          <span class="stat-label">API Calls <span id="calls-info" hidden>ⓘ</span></span>
           <span class="stat-value green" id="stat-calls">-</span>
         </div>
         <div class="stat-card" style="animation-delay:0.1s">
           <span class="stat-label">Sessions</span>
           <span class="stat-value green" id="stat-sessions">-</span>
+          <span class="stat-detail" id="stat-updating" role="status" hidden></span>
         </div>
         <div class="stat-card" style="animation-delay:0.2s">
-          <span class="stat-label">Input Tokens</span>
+          <span class="stat-label" id="stat-input-label">Uncached Input</span>
           <span class="stat-value green" id="stat-input">-</span>
+          <span class="stat-detail" id="stat-input-detail"></span>
         </div>
         <div class="stat-card" style="animation-delay:0.3s">
           <span class="stat-label">Output Tokens</span>
           <span class="stat-value green" id="stat-output">-</span>
         </div>
         <div class="stat-card" style="animation-delay:0.4s">
-          <span class="stat-label" title="Estimated value at Anthropic API rates — not actual spend on Max plan">API Value</span>
+          <span class="stat-label" id="stat-cost-label" title="Estimated value at Anthropic and Mistral API rates — not actual plan spend">API Value</span>
           <span class="stat-value red" id="stat-cost">-</span>
+          <span class="stat-detail" id="stat-cost-detail" hidden></span>
         </div>
       </div>
+
+      <div class="stats-warning" id="stats-error" role="status" hidden></div>
+      <div class="stats-warnings" id="stats-warnings" style="display:none"></div>
 
       <div class="chart-section">
         <div class="chart-container">
@@ -99,6 +110,7 @@
                 <th class="th-select"><input type="checkbox" id="select-all-sessions" title="Select all"></th>
                 <th data-col="date">Date <span class="sort-arrow"></span></th>
                 <th data-col="project">Project <span class="sort-arrow"></span></th>
+                <th data-col="source">Source <span class="sort-arrow"></span></th>
                 <th data-col="title">Title <span class="sort-arrow"></span></th>
                 <th data-col="models">Models <span class="sort-arrow"></span></th>
                 <th class="num" data-col="api_calls">API Calls <span class="sort-arrow"></span></th>
@@ -148,6 +160,7 @@
         </select>
       </div>
     </div>
+    <div class="stats-warning" id="sp-error" role="status" hidden></div>
     <div class="session-panel-summary" id="sp-summary"></div>
     <div class="session-panel-events" id="sp-events"></div>
   </div>

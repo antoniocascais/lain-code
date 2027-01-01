@@ -5,6 +5,8 @@ const SP_POLL_MAX_MS = 30000;
 
 const sessionPanel = {
   file: '',
+  source: 'claude',
+  generation: 0,
   lastCount: 0,
   allEvents: [],
   pollTimer: null,
@@ -21,6 +23,7 @@ const spEl = {
   name: document.getElementById('sp-name'),
   meta: document.getElementById('sp-meta'),
   summary: document.getElementById('sp-summary'),
+  error: document.getElementById('sp-error'),
   autoScroll: document.getElementById('sp-auto-scroll'),
   showThinking: document.getElementById('sp-show-thinking'),
   showToolResults: document.getElementById('sp-show-tool-results'),
@@ -57,6 +60,7 @@ function spExtractContent(event) {
 
   if (Array.isArray(content)) {
     for (const block of content) {
+      if (!block) continue;
       if (block.type === 'text' && block.text) {
         parts.push(`<div class="sp-text">${esc(block.text)}</div>`);
       }
@@ -84,7 +88,7 @@ function spExtractContent(event) {
         if (typeof block.content === 'string') {
           resultText = block.content;
         } else if (Array.isArray(block.content)) {
-          resultText = block.content.map(c => c.text || c.tool_name || '').join('\n');
+          resultText = block.content.map(c => c?.text || c?.tool_name || '').join('\n');
         }
         if (resultText) {
           const lines = resultText.split('\n');
@@ -162,7 +166,7 @@ function spUpdateSummary() {
     if (e.type === 'user') counts.user++;
     if (e.message?.content && Array.isArray(e.message.content)) {
       for (const b of e.message.content) {
-        if (b.type === 'tool_use') counts.tools++;
+        if (b?.type === 'tool_use') counts.tools++;
       }
     }
   }
@@ -178,24 +182,64 @@ function spSchedulePoll() {
   sessionPanel.pollTimer = setInterval(spPoll, sessionPanel.pollInterval);
 }
 
+// Shown when the backend can't serve events for this source (e.g. Vibe
+// journals): stop polling and say so instead of retrying forever.
+function spShowUnavailable(message) {
+  if (sessionPanel.pollTimer) {
+    clearInterval(sessionPanel.pollTimer);
+    sessionPanel.pollTimer = null;
+  }
+  sessionPanel.file = '';
+  spEl.events.innerHTML = `<div class="loading">${esc(message)}</div>`;
+  spEl.summary.innerHTML = '';
+}
+
+function spRetry(retryAfter) {
+  sessionPanel.pollInterval = retryDelay(sessionPanel.pollInterval, retryAfter);
+  spEl.error.textContent = `Session updates paused. Retrying in ${Math.ceil(sessionPanel.pollInterval / 1000)}s.`;
+  spEl.error.hidden = false;
+  spSchedulePoll();
+}
+
 async function spPoll() {
   if (!sessionPanel.file || sessionPanel.isPolling) return;
+  // Generation token: a late response from a previously opened session must not
+  // touch the newer panel's DOM, and its finally must not clobber isPolling.
+  const gen = sessionPanel.generation;
   sessionPanel.isPolling = true;
   try {
-    const res = await fetch(`/api/session/events?file=${encodeURIComponent(sessionPanel.file)}&after=${sessionPanel.lastCount}`);
-    if (!res.ok) return;
+    // Source selects the data root on the backend; never omit it for Vibe files.
+    const res = await fetch(`/api/session/events?source=${encodeURIComponent(sessionPanel.source)}&file=${encodeURIComponent(sessionPanel.file)}&after=${sessionPanel.lastCount}`);
+    if (gen !== sessionPanel.generation) return;
+    if (!res.ok) {
+      if (res.status === 429 || (res.status >= 500 && res.status !== 501)) {
+        spRetry(res.headers.get('Retry-After'));
+        return;
+      }
+      spEl.error.hidden = true;
+      let detail = '';
+      try { detail = (await res.json()).detail || ''; } catch {}
+      if (gen !== sessionPanel.generation) return;
+      spShowUnavailable(detail || `Session events unavailable (HTTP ${res.status})`);
+      return;
+    }
     const data = await res.json();
-    if (data.events && data.events.length > 0) {
+    if (gen !== sessionPanel.generation) return;
+    spEl.error.hidden = true;
+    if (data.unsupported || data.error || !Array.isArray(data.events)) {
+      spShowUnavailable(data.detail || data.error || 'Session events are not supported for this source');
+      return;
+    }
+    if (data.events.length > 0) {
       if (sessionPanel.pollInterval !== SP_POLL_BASE_MS) {
         sessionPanel.pollInterval = SP_POLL_BASE_MS;
         sessionPanel.emptyPolls = 0;
         spSchedulePoll();
       }
-      for (const ev of data.events) {
-        sessionPanel.allEvents.push(ev);
-        const html = spRenderEvent(ev, sessionPanel.allEvents.length - 1);
-        if (html) spEl.events.insertAdjacentHTML('beforeend', html);
-      }
+      const events = data.events.filter(ev => ev && typeof ev === 'object');
+      const html = events.map((ev, i) => spRenderEvent(ev, sessionPanel.allEvents.length + i)).join('');
+      if (html) spEl.events.insertAdjacentHTML('beforeend', html);
+      sessionPanel.allEvents.push(...events);
       sessionPanel.lastCount = data.total;
       spApplyFilters();
       spUpdateSummary();
@@ -210,30 +254,46 @@ async function spPoll() {
         spSchedulePoll();
       }
     }
-  } catch (e) {
-    console.error('Session poll error:', e);
+  } catch {
+    if (gen === sessionPanel.generation) spRetry();
   } finally {
-    sessionPanel.isPolling = false;
+    if (gen === sessionPanel.generation) sessionPanel.isPolling = false;
   }
 }
 
 function openSessionPanel(session) {
   if (typeof closeAnalyzePanel === 'function') closeAnalyzePanel();
+  // Invalidate any in-flight poll from the previously open session.
+  sessionPanel.generation++;
   sessionPanel.file = session.filepath;
+  sessionPanel.source = normalizeSource(session.source);
   sessionPanel.lastCount = 0;
   sessionPanel.allEvents = [];
   sessionPanel.pollInterval = SP_POLL_BASE_MS;
   sessionPanel.emptyPolls = 0;
   sessionPanel.isPolling = false;
   spEl.events.innerHTML = '';
+  spEl.error.hidden = true;
+  spEl.summary.innerHTML = '';
   spEl.autoScroll.checked = true;
   spEl.showThinking.checked = false;
   spEl.showToolResults.checked = true;
   spEl.filterType.value = 'all';
 
   spEl.name.textContent = session.title || session.session_id.slice(0, 12);
-  spEl.meta.textContent =
-    `${session.project || ''} · ${session.date || ''} · ${Object.keys(session.models).map(shortModelName).join(', ')}`;
+  const metaParts = [
+    session.project || '',
+    session.date || '',
+    Object.keys(session.models).map(shortModelName).join(', '),
+  ];
+  // Vibe keeps raw reported/cached/total fields alongside the normalized ones.
+  const tokenInfo = vibeTokenSummary(session);
+  if (tokenInfo) metaParts.push(tokenInfo);
+  metaParts.push(`calls: ${formatNumber(session.api_calls)}`);
+  metaParts.push(session.pricing_fallback
+    ? `estimated cost: ${formatCost(session.cost)} (root rates for ${session.pricing_model})`
+    : `cost: ${formatCost(session.cost)}`);
+  spEl.meta.textContent = metaParts.filter(Boolean).join(' · ');
 
   spEl.panel.classList.add('open');
   spEl.overlay.classList.add('open');
@@ -243,6 +303,9 @@ function openSessionPanel(session) {
 }
 
 function closeSessionPanel() {
+  // Invalidate in-flight polls so their responses cannot touch the closed panel.
+  sessionPanel.generation++;
+  sessionPanel.isPolling = false;
   if (sessionPanel.pollTimer) {
     clearInterval(sessionPanel.pollTimer);
     sessionPanel.pollTimer = null;

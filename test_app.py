@@ -416,6 +416,90 @@ class TestStatsAPI:
         # proj1 session (09:00) + proj2 session (no timestamp) = 2
         assert data["sessions"] == 2
 
+    def _add_timed_session(self, name, timestamp):
+        project = self.data_dir / name
+        project.mkdir()
+        record = {
+            "type": "assistant",
+            "timestamp": timestamp,
+            "sessionId": name,
+            "message": {
+                "model": "claude-sonnet-4",
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                },
+            },
+        }
+        (project / "session.jsonl").write_text(json.dumps(record) + "\n")
+
+    def test_minute_end_includes_submillisecond_timestamps(self):
+        self._add_timed_session("late", "2025-01-15T09:00:59.999999Z")
+        response = self.client.get("/api/stats", params={
+            "projects": "late", "end": "2025-01-15T09:00",
+        })
+        assert response.json()["sessions"] == 1
+
+    def test_exact_instant_z_and_offset_start_is_inclusive(self):
+        self._add_timed_session("offset-exact", "2025-01-15T09:00:00+00:00")
+        response = self.client.get("/api/stats", params={
+            "projects": "offset-exact",
+            "start": "2025-01-15T09:00:00Z",
+            "end": "2025-01-15T09:00:00Z",
+        })
+        assert response.status_code == 200
+        assert response.json()["sessions"] == 1
+
+    def test_non_utc_offsets_compare_by_instant(self):
+        self._add_timed_session("offset-non-utc", "2025-01-15T09:00:00+02:00")
+        cases = [
+            ("2025-01-15T08:00:00Z", 0),
+            ("2025-01-15T06:00:00Z", 1),
+            ("2025-01-15T08:30:00+01:00", 0),
+            ("2025-01-15T06:30:00+01:00", 1),
+        ]
+        for start, expected in cases:
+            response = self.client.get("/api/stats", params={
+                "projects": "offset-non-utc", "start": start,
+            })
+            assert response.status_code == 200
+            assert response.json()["sessions"] == expected, start
+
+    def test_sessions_sort_by_utc_instant_with_missing_and_invalid_last(self):
+        self._add_timed_session("sort-offset", "2025-01-15T10:00:00+02:00")
+        self._add_timed_session("sort-z", "2025-01-15T09:00:00Z")
+        self._add_timed_session("sort-missing", None)
+        self._add_timed_session("sort-invalid", "not-a-timestamp")
+
+        response = self.client.get("/api/stats", params={
+            "projects": "sort-offset,sort-z,sort-missing,sort-invalid",
+        })
+        assert response.status_code == 200
+        session_ids = [s["session_id"] for s in response.json()["sessions_list"]]
+        assert len(session_ids) == 4
+        assert session_ids[:2] == ["sort-z", "sort-offset"]
+        assert set(session_ids[2:]) == {"sort-missing", "sort-invalid"}
+
+    def test_date_only_bounds_use_session_utc_calendar_date(self):
+        self._add_timed_session("offset-date", "2025-01-15T23:30:00-02:00")
+        for bound, expected in (("2025-01-15", 0), ("2025-01-16", 1)):
+            response = self.client.get("/api/stats", params={
+                "projects": "offset-date", "start": bound, "end": bound,
+            })
+            assert response.status_code == 200
+            assert response.json()["sessions"] == expected, bound
+
+    def test_invalid_bounds_return_400(self):
+        for params, bound_name in (
+            ({"start": "not-a-date"}, "start"),
+            ({"end": "2025-02-30"}, "end"),
+        ):
+            response = self.client.get("/api/stats", params=params)
+            assert response.status_code == 400
+            assert bound_name in response.json()["detail"].lower()
+
     def test_empty_data_dir(self, tmp_path):
         import app as app_module
         app_module.DATA_DIR = str(tmp_path / "empty")
@@ -458,3 +542,32 @@ class TestNormalizeBound:
         """Start bounds should never get Z suffix — keeps comparison tight."""
         result = _normalize_bound("2025-01-15T09:00")
         assert not result.endswith("Z")
+
+
+def test_session_cache_reuses_only_unchanged_files(make_jsonl, assistant_record):
+    first = make_jsonl([assistant_record()], "first.jsonl")
+    other = make_jsonl([assistant_record()], "other.jsonl")
+    with patch("app.open", wraps=open) as reads:
+        original = parse_session(str(first))
+        original["models"].clear()
+        original["filepath"] = "request specific"
+        parse_session(str(other))
+        cached = parse_session(str(first))
+        assert cached["filepath"] == str(first)
+        assert cached["models"]
+        assert reads.call_count == 2
+
+        make_jsonl([assistant_record(input_tokens=200)], "first.jsonl")
+        assert parse_session(str(first))["input_tokens"] == 200
+        parse_session(str(other))
+        assert reads.call_count == 3
+        with first.open("a") as out:
+            out.write(json.dumps(assistant_record()) + "\n")
+        assert parse_session(str(first))["api_calls"] == 2
+
+
+def test_session_cache_does_not_keep_transient_read_failures(make_jsonl, assistant_record):
+    path = str(make_jsonl([assistant_record()]))
+    with patch("app.open", side_effect=OSError):
+        assert parse_session(path) is None
+    assert parse_session(path)["api_calls"] == 1

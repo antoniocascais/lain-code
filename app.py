@@ -1,12 +1,15 @@
-"""lain-code: FastAPI backend for Claude Code session analytics."""
+"""lain-code: FastAPI backend for Claude Code and Mistral Vibe analytics."""
 
 import asyncio
 import logging
 import os
 import json
+import re
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
@@ -14,10 +17,22 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from analyze_sessions import run_patterns, run_stats, build_analysis_prompt, parse_all
+from vibe_sessions import (
+    VIBE_MODEL_PRICING,
+    VIBE_PRICING_SOURCE,
+    discover_vibe_sessions,
+    estimate_vibe_cost,
+    parse_vibe_session,
+    vibe_project_key,
+)
 
 app = FastAPI()
 
 DATA_DIR = os.environ.get("LAIN_DATA_DIR", os.path.expanduser("~/.claude/projects"))
+VIBE_DATA_DIR = os.environ.get(
+    "LAIN_VIBE_DATA_DIR", os.path.expanduser("~/.vibe/logs/session/unified")
+)
+CLAUDE_PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 
 # Per 1M tokens: (input, output, cache_read, cache_create)
 # Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-07-19)
@@ -61,20 +76,27 @@ ALIASES = {
 }
 
 
+def _file_version(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=4096)
+def _file_cwd(path: Path, version: tuple[int, ...]) -> str | None:
+    with path.open() as handle:
+        for line in handle:
+            if line.strip() and (cwd := json.loads(line).get("cwd")):
+                return cwd
+    return None
+
+
 def _read_cwd_from_jsonl(files: list[Path]) -> str | None:
     """Read the cwd from the first JSONL entry that has one."""
-    for f in files:
+    for path in files:
         try:
-            with open(f) as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    obj = json.loads(line)
-                    cwd = obj.get("cwd")
-                    if cwd:
-                        return cwd
-        except (PermissionError, OSError, json.JSONDecodeError):
+            if cwd := _file_cwd(path, _file_version(path)):
+                return cwd
+        except (OSError, json.JSONDecodeError):
             continue
     return None
 
@@ -147,6 +169,18 @@ def estimate_cost(input_t: int, output_t: int, cache_read: int, cache_create: in
 
 
 def parse_session(filepath: str) -> dict | None:
+    try:
+        session = _cached_session(filepath, _file_version(Path(filepath)), date.today())
+    except OSError:
+        return None
+    if session is None:
+        return None
+    # Request-specific project and path fields must never enter the cache.
+    return {**session, "models": session["models"].copy()}
+
+
+@lru_cache(maxsize=4096)
+def _cached_session(filepath: str, version: tuple[int, ...], today: date) -> dict | None:
     models = defaultdict(int)
     input_tokens = 0
     output_tokens = 0
@@ -157,52 +191,48 @@ def parse_session(filepath: str) -> dict | None:
     session_id = None
     title = None
 
-    try:
-        with open(filepath) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+    with open(filepath) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            ts = obj.get("timestamp")
+            if ts:
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+
+            if not session_id:
+                session_id = obj.get("sessionId")
+
+            if obj.get("type") == "custom-title":
+                title = obj.get("customTitle")
+
+            if obj.get("type") == "assistant":
+                msg = obj.get("message", {})
+                if not isinstance(msg, dict):
                     continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                ts = obj.get("timestamp")
-                if ts:
-                    if first_ts is None or ts < first_ts:
-                        first_ts = ts
-                    if last_ts is None or ts > last_ts:
-                        last_ts = ts
-
-                if not session_id:
-                    session_id = obj.get("sessionId")
-
-                if obj.get("type") == "custom-title":
-                    title = obj.get("customTitle")
-
-                if obj.get("type") == "assistant":
-                    msg = obj.get("message", {})
-                    if not isinstance(msg, dict):
-                        continue
-                    model = msg.get("model", "")
-                    if model:
-                        models[model] += 1
-                    usage = msg.get("usage", {})
-                    input_tokens += usage.get("input_tokens", 0)
-                    output_tokens += usage.get("output_tokens", 0)
-                    cache_read += usage.get("cache_read_input_tokens", 0)
-                    cache_create += usage.get("cache_creation_input_tokens", 0)
-    except (PermissionError, OSError):
-        return None
-
+                model = msg.get("model", "")
+                if model:
+                    models[model] += 1
+                usage = msg.get("usage", {})
+                input_tokens += usage.get("input_tokens", 0)
+                output_tokens += usage.get("output_tokens", 0)
+                cache_read += usage.get("cache_read_input_tokens", 0)
+                cache_create += usage.get("cache_creation_input_tokens", 0)
     if not models:
         return None
 
     dominant_model = max(models, key=models.get)
     session_date = first_ts[:10] if first_ts else None
     cost = estimate_cost(input_tokens, output_tokens, cache_read, cache_create,
-                         dominant_model, when=session_date)
+                         dominant_model, when=session_date or today.isoformat())
 
     return {
         "session_id": session_id or Path(filepath).stem,
@@ -221,8 +251,7 @@ def parse_session(filepath: str) -> dict | None:
     }
 
 
-@app.get("/api/projects")
-def get_projects():
+def _claude_projects() -> dict:
     projects = {}
     base = Path(DATA_DIR)
     if not base.exists():
@@ -240,7 +269,34 @@ def get_projects():
             "folder": folder,
             "name": friendly_name(cwd, folder),
             "sessions": len(jsonl_files),
+            "source": "claude",
         }
+    return projects
+
+
+def _vibe_projects(discovery: dict) -> dict:
+    projects = {}
+    for session in discovery["sessions"]:
+        folder = session["project_folder"]
+        if folder not in projects:
+            projects[folder] = {
+                "folder": folder,
+                "name": session["project"],
+                "sessions": 0,
+                "source": "vibe",
+            }
+        projects[folder]["sessions"] += 1
+    return projects
+
+
+@app.get("/api/projects")
+def get_projects(source: Literal["all", "claude", "vibe"] = "claude"):
+    projects = {}
+    if source in ("claude", "all"):
+        projects.update(_claude_projects())
+    if source in ("vibe", "all"):
+        discovery = discover_vibe_sessions(VIBE_DATA_DIR, friendly_name)
+        projects.update(_vibe_projects(discovery))
     return projects
 
 
@@ -260,92 +316,308 @@ def _normalize_bound(s: str, *, is_end: bool = False) -> str:
     return s
 
 
+_MINUTE_PRECISION = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?$",
+    re.IGNORECASE,
+)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _parse_iso_datetime(value: str) -> datetime:
+    if not isinstance(value, str):
+        raise TypeError("timestamp must be a string")
+    candidate = value.strip()
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    return _as_utc(datetime.fromisoformat(candidate))
+
+
+def _parse_bound(value: str, *, is_end: bool = False) -> date | datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="Invalid date bound")
+    candidate = value.strip()
+    if not candidate:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate):
+            return date.fromisoformat(candidate)
+        parsed = _parse_iso_datetime(candidate)
+        if is_end and _MINUTE_PRECISION.fullmatch(candidate):
+            parsed += timedelta(seconds=59, microseconds=999999)
+        return parsed
+    except (TypeError, ValueError, OverflowError) as exc:
+        bound_name = "end" if is_end else "start"
+        raise HTTPException(
+            status_code=400, detail=f"Invalid {bound_name} bound: {value}"
+        ) from exc
+
+
+def _coerce_bound(value: object, *, is_end: bool = False) -> date | datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if isinstance(value, date):
+        return value
+    return _parse_bound(value, is_end=is_end)
+
+
+def _session_in_range(session: dict, norm_start: object, norm_end: object) -> bool:
+    start = _coerce_bound(norm_start)
+    end = _coerce_bound(norm_end, is_end=True)
+    if start is None and end is None:
+        return True
+    raw_timestamp = session.get("first_ts")
+    if not raw_timestamp:
+        return True
+    try:
+        session_dt = _parse_iso_datetime(raw_timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    session_date = session_dt.date()
+    if isinstance(start, datetime):
+        if session_dt < start:
+            return False
+    elif isinstance(start, date) and session_date < start:
+        return False
+    if isinstance(end, datetime):
+        if session_dt > end:
+            return False
+    elif isinstance(end, date) and session_date > end:
+        return False
+    return True
+
+
+_MIN_SESSION_TIMESTAMP = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _session_sort_key(session: dict) -> datetime:
+    raw_timestamp = session.get("first_ts")
+    if not raw_timestamp:
+        return _MIN_SESSION_TIMESTAMP
+    try:
+        return _parse_iso_datetime(raw_timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return _MIN_SESSION_TIMESTAMP
+
+
 @app.get("/api/stats")
 def get_stats(
     projects: str = Query("", description="Comma-separated folder names"),
     start: str = Query("", description="Start date or datetime (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)"),
     end: str = Query("", description="End date or datetime (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)"),
+    source: Literal["all", "claude", "vibe"] = "claude",
 ):
-    base = Path(DATA_DIR)
-    if not base.exists():
-        return {"api_calls": 0, "sessions": 0, "input_tokens": 0, "output_tokens": 0,
-                "cache_read_tokens": 0, "cache_create_tokens": 0, "models": {},
-                "files_scanned": 0, "cost": 0, "sessions_list": []}
     selected = set(projects.split(",")) if projects else set()
-    norm_start = _normalize_bound(start)
-    norm_end = _normalize_bound(end, is_end=True)
-
-    total_models = defaultdict(int)
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    total_cache_create = 0
-    total_cost = 0.0
+    norm_start = _parse_bound(start)
+    norm_end = _parse_bound(end, is_end=True)
     sessions_list = []
-    files_scanned = 0
+    claude_files_scanned = 0
+    vibe_discovery = {
+        "sessions": [],
+        "files_scanned": 0,
+        "listing_files_scanned": 0,
+        "stale_fallbacks": 0,
+        "skipped_session_ids": [],
+        "skipped_child_session_ids": [],
+        "child_sessions_included": 0,
+        "double_counting_uncertain": False,
+        "warnings": [],
+    }
 
-    for d in base.iterdir():
-        if not d.is_dir():
-            continue
-        folder = d.name
-        if selected and folder not in selected:
-            continue
-
-        jsonl_files = list(d.rglob("*.jsonl"))
-        cwd = _read_cwd_from_jsonl(jsonl_files)
-        display_name = friendly_name(cwd, folder)
-
-        for f in jsonl_files:
-            files_scanned += 1
-            session = parse_session(str(f))
-            if not session:
-                continue
-
-            if norm_start:
-                if "T" in norm_start:
-                    if session["first_ts"] and session["first_ts"] < norm_start:
+    if source in ("claude", "all"):
+        base = Path(DATA_DIR)
+        if base.exists():
+            for d in base.iterdir():
+                if not d.is_dir():
+                    continue
+                folder = d.name
+                if selected and folder not in selected:
+                    continue
+                jsonl_files = list(d.rglob("*.jsonl"))
+                cwd = _read_cwd_from_jsonl(jsonl_files)
+                display_name = friendly_name(cwd, folder)
+                for f in jsonl_files:
+                    claude_files_scanned += 1
+                    session = parse_session(str(f))
+                    if not session or not _session_in_range(session, norm_start, norm_end):
                         continue
-                else:
-                    if session["date"] and session["date"] < norm_start:
-                        continue
-            if norm_end:
-                if "T" in norm_end:
-                    if session["first_ts"] and session["first_ts"] > norm_end:
-                        continue
-                else:
-                    if session["date"] and session["date"] > norm_end:
-                        continue
+                    session["source"] = "claude"
+                    session["api_calls_available"] = True
+                    session["api_calls_complete"] = True
+                    session["api_calls_completeness"] = "complete"
+                    session["project"] = display_name
+                    session["project_folder"] = folder
+                    try:
+                        session["filepath"] = str(Path(session["filepath"]).relative_to(base))
+                    except ValueError:
+                        pass
+                    sessions_list.append(session)
 
+    if source in ("vibe", "all") and (
+        not selected or any(re.fullmatch(r"vibe-[0-9a-f]{64}", key) for key in selected)
+    ):
+        def matches_vibe(cwd, first_ts):
+            if selected and cwd and vibe_project_key(cwd) not in selected:
+                return False
+            return _session_in_range({"first_ts": first_ts}, norm_start, norm_end)
+
+        filtered = selected or norm_start or norm_end
+        vibe_discovery = discover_vibe_sessions(
+            VIBE_DATA_DIR, friendly_name, matches=matches_vibe if filtered else None,
+        )
+        sessions_list.extend(vibe_discovery["sessions"])
+
+    sessions_list.sort(key=_session_sort_key, reverse=True)
+    total_models = defaultdict(int)
+    model_sessions = defaultdict(int)
+    for session in sessions_list:
+        if session["source"] == "claude":
             for model, count in session["models"].items():
                 total_models[model] += count
+        for model in session["models"] or ("unknown",):
+            model_sessions[model] += 1
 
-            total_input += session["input_tokens"]
-            total_output += session["output_tokens"]
-            total_cache_read += session["cache_read_tokens"]
-            total_cache_create += session["cache_create_tokens"]
-            total_cost += session["cost"]
+    total_input = sum(session["input_tokens"] for session in sessions_list)
+    total_output = sum(session["output_tokens"] for session in sessions_list)
+    total_cache_read = sum(session["cache_read_tokens"] for session in sessions_list)
+    total_cache_create = sum(session["cache_create_tokens"] for session in sessions_list)
+    total_cost = sum(
+        session["cost"] for session in sessions_list if session["cost"] is not None
+    )
+    unpriced_sessions = sum(
+        session["cost"] is None for session in sessions_list
+    )
+    # Numeric cost is a priced-session subtotal; completeness is separate.
+    cost_available = not sessions_list or unpriced_sessions < len(sessions_list)
+    claude_api_calls = sum(total_models.values())
+    vibe_sessions = [s for s in sessions_list if s["source"] == "vibe"]
+    claude_sessions = [s for s in sessions_list if s["source"] == "claude"]
+    provisional = sum(s["usage_provisional"] for s in vibe_sessions)
+    fallback_costs = [s["cost"] for s in vibe_sessions if s["pricing_fallback"]]
+    skipped_child_ids = vibe_discovery["skipped_child_session_ids"]
+    skipped_ids = vibe_discovery["skipped_session_ids"]
+    double_counting_uncertain = vibe_discovery["double_counting_uncertain"]
+    discovery_incomplete = bool(
+        skipped_ids
+        or skipped_child_ids
+        or double_counting_uncertain
+        or vibe_discovery["stale_fallbacks"]
+        or vibe_discovery.get("root_error", False)
+    )
 
-            session["project"] = display_name
-            session["project_folder"] = folder
-            # Store path relative to DATA_DIR for the events API
-            try:
-                session["filepath"] = str(Path(session["filepath"]).relative_to(base))
-            except ValueError:
-                pass
-            sessions_list.append(session)
+    # Availability describes included sessions; completeness also covers discovery gaps.
+    api_calls_available = bool(sessions_list) and all(
+        session.get("api_calls_available", False) for session in sessions_list
+    )
+    api_calls_total = sum(
+        session["api_calls"] for session in sessions_list
+        if session["api_calls"] is not None
+    )
+    if sessions_list:
+        api_calls_value = api_calls_total if api_calls_available else None
+    else:
+        api_calls_value = 0 if source == "claude" else None
+    api_calls_complete = api_calls_available and not discovery_incomplete
+    pricing_complete = unpriced_sessions == 0 and not discovery_incomplete
+    stats_complete = pricing_complete and api_calls_complete and not provisional
+    if not api_calls_available:
+        api_calls_completeness = "unavailable"
+    elif not api_calls_complete:
+        api_calls_completeness = "partial"
+    else:
+        api_calls_completeness = "complete"
+    if not cost_available:
+        pricing_status = "incomplete"
+    elif not pricing_complete:
+        pricing_status = "partial"
+    elif provisional:
+        pricing_status = "provisional"
+    elif fallback_costs:
+        pricing_status = "estimated"
+    else:
+        pricing_status = "complete"
 
-    sessions_list.sort(key=lambda s: s.get("first_ts") or "", reverse=True)
+    included_sources = {session["source"] for session in sessions_list}
+    pricing_sources = [
+        url
+        for source_name, url in (
+            ("claude", CLAUDE_PRICING_SOURCE),
+            ("vibe", VIBE_PRICING_SOURCE),
+        )
+        if source_name in included_sources
+    ]
+    pricing_source = pricing_sources[0] if len(pricing_sources) == 1 else None
+    raw_totals_complete = (
+        bool(vibe_sessions)
+        and len(vibe_sessions) == len(sessions_list)
+        and not discovery_incomplete
+        and not provisional
+    )
 
     return {
-        "api_calls": sum(total_models.values()),
+        "api_calls": api_calls_value,
+        "api_calls_available": api_calls_available,
+        "api_calls_complete": api_calls_complete,
+        "api_calls_completeness": api_calls_completeness,
+        "claude_api_calls": claude_api_calls,
         "sessions": len(sessions_list),
+        "claude_sessions": len(claude_sessions),
+        "vibe_sessions": len(vibe_sessions),
         "input_tokens": total_input,
         "output_tokens": total_output,
         "cache_read_tokens": total_cache_read,
         "cache_create_tokens": total_cache_create,
+        "reported_input_tokens": sum(s["reported_input_tokens"] for s in vibe_sessions),
+        "cached_input_tokens": sum(s["cached_input_tokens"] for s in vibe_sessions),
+        "total_tokens": sum(s["total_tokens"] for s in vibe_sessions),
+        "raw_token_totals_available": bool(vibe_sessions),
+        "raw_token_totals_complete": raw_totals_complete,
+        "raw_token_totals_scope": "vibe_only",
         "models": dict(total_models),
-        "files_scanned": files_scanned,
-        "cost": round(total_cost, 2),
+        "model_sessions": dict(model_sessions),
+        "model_call_counts_available": api_calls_available,
+        "files_scanned": (
+            claude_files_scanned + vibe_discovery["files_scanned"]
+            + vibe_discovery["listing_files_scanned"]
+        ),
+        "vibe_listing_files_scanned": vibe_discovery["listing_files_scanned"],
+        "vibe_stale_fallbacks": vibe_discovery["stale_fallbacks"],
+        "vibe_updating_sessions": provisional,
+        "usage_provisional": bool(provisional),
+        "pricing_estimated": bool(fallback_costs),
+        "vibe_cache_clamped_sessions": sum(s["cache_clamped"] for s in vibe_sessions),
+        "pricing_fallback_sessions": len(fallback_costs),
+        "pricing_fallback_cost": round(sum(fallback_costs), 2),
+        "claude_files_scanned": claude_files_scanned,
+        "vibe_meta_files_scanned": vibe_discovery["files_scanned"],
+        "cost": round(total_cost, 2) if cost_available else None,
+        "cost_available": cost_available,
+        "pricing_available": cost_available,
+        "pricing_complete": pricing_complete,
+        "pricing_status": pricing_status,
+        "pricing_source": pricing_source,
+        "pricing_sources": pricing_sources,
+        "unpriced_sessions": unpriced_sessions,
+        "unpriced_models": sorted({
+            s.get("model") or "unknown" for s in sessions_list if s["cost"] is None
+        }),
+        "skipped_sessions": len(skipped_ids),
+        "skipped_session_ids": skipped_ids,
+        "skipped_child_sessions": len(skipped_child_ids),
+        "skipped_child_session_ids": skipped_child_ids,
+        "child_sessions_included": vibe_discovery["child_sessions_included"],
+        "double_counting_uncertain": double_counting_uncertain,
+        "stats_complete": stats_complete,
+        "warnings": vibe_discovery["warnings"],
+        "source": source,
         "sessions_list": sessions_list,
     }
 
@@ -360,13 +632,32 @@ def _resolve_jsonl(base: Path, fp: str) -> Path:
     return resolved
 
 
+def _resolve_vibe_file(base: Path, fp: str) -> Path:
+    resolved = (base / fp).resolve()
+    if not resolved.is_relative_to(base):
+        raise HTTPException(status_code=400, detail=f"Invalid path: {fp}")
+    if not resolved.is_file() or resolved.suffix not in (".json", ".jsonl"):
+        raise HTTPException(status_code=404, detail=f"File not found: {fp}")
+    return resolved
+
+
 @app.get("/api/session/events")
 def get_session_events(
-    file: str = Query(..., description="JSONL file path relative to data dir"),
+    file: str = Query(..., description="File path relative to the selected data root"),
     after: int = Query(0, description="Return events after this line number"),
     limit: int = Query(500, description="Max events to return per request"),
+    source: Literal["claude", "vibe"] = "claude",
 ):
-    base = Path(DATA_DIR).resolve()
+    base = Path(DATA_DIR if source == "claude" else VIBE_DATA_DIR).resolve()
+    if source == "vibe":
+        _resolve_vibe_file(base, file)
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Unsupported Vibe session events: journals are chunked recovery "
+                "records without a reliable Claude-compatible event normalization"
+            ),
+        )
     filepath = _resolve_jsonl(base, file)
 
     try:
@@ -408,6 +699,7 @@ def analyze_status():
 
 class AnalyzeRequest(BaseModel):
     filepaths: list[str]
+    source: Literal["claude"] = "claude"
 
 
 @app.post("/api/analyze")
@@ -418,9 +710,21 @@ async def analyze_sessions(req: AnalyzeRequest):
         raise HTTPException(status_code=400, detail="No sessions selected")
 
     base = Path(DATA_DIR).resolve()
+    vibe_base = Path(VIBE_DATA_DIR).resolve()
+    if base.is_relative_to(vibe_base) or vibe_base.is_relative_to(base):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid analysis configuration: Claude and Vibe data roots overlap; "
+                "configure disjoint LAIN_DATA_DIR and LAIN_VIBE_DATA_DIR roots"
+            ),
+        )
     paths: list[Path] = []
     for fp in req.filepaths:
-        paths.append(_resolve_jsonl(base, fp))
+        path = _resolve_jsonl(base, fp)
+        if path.is_relative_to(vibe_base):
+            raise HTTPException(status_code=400, detail="Vibe sessions cannot be analyzed")
+        paths.append(path)
 
     async def stream():
         try:
