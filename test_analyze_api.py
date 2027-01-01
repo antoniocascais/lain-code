@@ -189,6 +189,42 @@ class TestAnalyzeValidation:
             r = client.post("/api/analyze", json={"filepaths": [rel]})
         assert r.status_code == 200
 
+    @pytest.mark.parametrize("direction", ["claude_parent", "vibe_parent"])
+    def test_overlapping_roots_rejected_before_processing(
+        self, client, project_with_session, data_dir, tmp_path, monkeypatch, direction,
+    ):
+        if direction == "claude_parent":
+            claude_root = tmp_path
+            vibe_root = tmp_path / "vibe"
+            rel = str(project_with_session.relative_to(tmp_path))
+        else:
+            claude_root = data_dir / "proj1"
+            vibe_root = data_dir
+            rel = project_with_session.name
+        monkeypatch.setattr(app_module, "DATA_DIR", str(claude_root))
+        monkeypatch.setattr(app_module, "VIBE_DATA_DIR", str(vibe_root))
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("overlapping roots must be rejected before processing")
+
+        monkeypatch.setattr(app_module, "parse_all", fail_if_called)
+        response = client.post("/api/analyze", json={"filepaths": [rel]})
+        assert response.status_code == 400
+        detail = response.json()["detail"].lower()
+        assert "overlap" in detail
+        assert "disjoint" in detail
+
+    def test_disjoint_roots_still_allow_analysis(
+        self, client, project_with_session, data_dir, tmp_path, monkeypatch,
+    ):
+        vibe_root = tmp_path / "disjoint-vibe"
+        vibe_root.mkdir()
+        monkeypatch.setattr(app_module, "VIBE_DATA_DIR", str(vibe_root))
+        rel = str(project_with_session.relative_to(data_dir))
+        with mock_analysis():
+            response = client.post("/api/analyze", json={"filepaths": [rel]})
+        assert response.status_code == 200
+
     def test_path_traversal_blocked(self, client):
         r = client.post("/api/analyze", json={"filepaths": ["../../etc/passwd"]})
         assert r.status_code == 400

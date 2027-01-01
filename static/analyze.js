@@ -119,11 +119,18 @@ function closeAnalyzePanel() {
 
 // Wire up button
 azEl.btn.addEventListener('click', () => {
-  const filepaths = [];
+  const sessions = [];
   for (const idx of state.selectedSessions) {
     const s = state.sortedSessions[idx];
-    if (s) filepaths.push(s.filepath);
+    if (s) sessions.push(s);
   }
+  // Claude-only analysis: block here too, so Vibe transcripts are never posted
+  // even if the button's disabled state was bypassed.
+  if (analyzeSelectionState(sessions).disabled) {
+    updateAnalyzeButton();
+    return;
+  }
+  const filepaths = sessions.map(s => s.filepath);
   if (filepaths.length > 0) openAnalyzePanel(filepaths);
 });
 

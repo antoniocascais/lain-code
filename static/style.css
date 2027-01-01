@@ -438,6 +438,12 @@ body.sidebar-resizing {
   font-weight: 700;
 }
 
+.stat-detail {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-family: 'Share Tech Mono', monospace;
+}
+
 .stat-value.green { color: var(--accent-green); text-shadow: var(--glow-green); }
 .stat-value.red { color: var(--accent-red); text-shadow: var(--glow-red); }
 
@@ -479,6 +485,12 @@ body.sidebar-resizing {
 .legend-name { flex: 1; color: var(--text-primary); }
 .legend-count { color: var(--accent-green); min-width: 50px; text-align: right; }
 .legend-pct { color: var(--text-dim); min-width: 50px; text-align: right; }
+
+.legend-note {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding-bottom: 8px;
+}
 
 /* Table */
 .table-section {
@@ -1019,4 +1031,60 @@ tbody tr.clickable-row:hover {
 
 @media (max-width: 480px) {
   .stat-cards { grid-template-columns: 1fr; }
+}
+
+/* Source filter (All / Claude / Vibe) */
+.source-filter { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.source-btn {
+  padding: 6px 14px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 12px;
+  border-radius: 20px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.source-btn:hover { border-color: var(--accent-cyan); color: var(--text-primary); }
+
+.source-btn.active {
+  border-color: var(--accent-cyan);
+  color: var(--accent-cyan);
+  box-shadow: 0 0 8px rgba(0, 212, 255, 0.3);
+}
+
+/* Source badges — Claude green, Vibe magenta, distinct in the combined view */
+.src-badge {
+  font-size: 9px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.src-claude {
+  color: var(--accent-green);
+  border: 1px solid var(--accent-green);
+}
+
+.src-vibe {
+  color: var(--accent-magenta);
+  border: 1px solid var(--accent-magenta);
+}
+
+/* Backend warnings (unpriced sessions, unavailable counts) */
+.stats-warnings { margin: -8px 0 16px; }
+
+.stats-warning {
+  color: var(--accent-amber);
+  font-size: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--accent-amber);
+  border-radius: 4px;
+  margin-bottom: 6px;
 }

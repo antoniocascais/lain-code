@@ -9,7 +9,7 @@ WORKDIR /app
 ENV HOME=/tmp
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py analyze_sessions.py parse_models.py ./
+COPY app.py analyze_sessions.py parse_models.py vibe_sessions.py ./
 COPY static/ static/
 COPY entrypoint.sh .
 
@@ -24,6 +24,6 @@ FROM base AS test
 USER root
 COPY requirements-test.txt .
 RUN pip install --no-cache-dir -r requirements-test.txt
-COPY conftest.py pytest.ini test_*.py ./
+COPY conftest.py pytest.ini test_*.py Dockerfile docker-compose.yml ./
 USER lain
 CMD ["python", "-m", "pytest", "-v"]
